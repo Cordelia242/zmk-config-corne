@@ -1,6 +1,6 @@
 file_format: "1"
-id: corne_dongle
-name: Corne Dongle (MSP1503 OLED)
+id: corne_screen
+name: Corne Screen (MSP1503, listen only)
 type: shield
 url: https://github.com/Cordelia242/zmk-config-corne
 requirements:
