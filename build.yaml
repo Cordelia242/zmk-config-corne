@@ -4,7 +4,7 @@
 # 5 profiles). The left half also broadcasts its status (layer, batteries,
 # modifiers, WPM) over BLE advertisements.
 #
-# corne_screen: optional "listen only" screen = nice!nano v2 + MSP1503 1.5"
+# msp1503_screen: optional "listen only" screen = nice!nano v2 + MSP1503 1.5"
 # OLED (SSD1327, I2C). It never connects to the keyboard, it only listens.
 ---
 include:
@@ -13,6 +13,6 @@ include:
   - board: nice_nano//zmk
     shield: corne_right
   - board: nice_nano//zmk
-    shield: corne_screen
+    shield: msp1503_screen
   - board: nice_nano//zmk
     shield: settings_reset

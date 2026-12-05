@@ -1,5 +1,5 @@
 file_format: "1"
-id: corne_screen
+id: msp1503_screen
 name: Corne Screen (MSP1503, listen only)
 type: shield
 url: https://github.com/Cordelia242/zmk-config-corne

@@ -34,7 +34,7 @@
 LOG_MODULE_REGISTER(corne_screen, CONFIG_ZMK_LOG_LEVEL);
 
 /* Full layer names (the advertisement only carries 4 characters). */
-static const char *const layer_names[] = {"QWERTY", "NUM-NAV", "SYMBOLS", "FUNCTIONS"};
+static const char *const layer_names[] = {"QWERTY", "NUM-NAV", "SYMBOLS", "FUNCTION"};
 
 /* Blank the OLED after this long without any change, to avoid burn-in. */
 #define IDLE_BLANK_MS (5 * 60 * 1000)

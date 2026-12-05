@@ -1,4 +1,4 @@
-if SHIELD_CORNE_SCREEN
+if SHIELD_MSP1503_SCREEN
 
 config ZMK_KEYBOARD_NAME
     default "Corne Screen"

@@ -1,2 +1,0 @@
-config SHIELD_CORNE_SCREEN
-    def_bool $(shields_list_contains,corne_screen)
