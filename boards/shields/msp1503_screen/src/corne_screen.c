@@ -7,10 +7,10 @@
  *   | Corne                    BT1 |
  *   |------------------------------|
  *   |           NUM-NAV            |
- *   |  (bongo cat)           74    |
- *   |                       WPM    |
- *   | L [##########     ]   85%    |
- *   | R [#######        ]   62%    |
+ *   |  (bongo cat)   WPM      74   |
+ *   |                     max 92   |
+ *   |  .:|||:. .:||:.   (WPM 5min) |
+ *   | L [####  ] 85%  R [###  ] 62%|
  *   | [CTL][OPT][CMD][SFT]         |
  *   |        -58 dBm               |
  *   +------------------------------+
@@ -76,7 +76,7 @@ static const struct anim_seq anims[] = {
 
 static const struct device *display_dev = DEVICE_DT_GET(DT_CHOSEN(zephyr_display));
 
-static lv_obj_t *lbl_name, *lbl_output, *lbl_layer, *lbl_wpm, *lbl_wpm_caption, *lbl_footer;
+static lv_obj_t *lbl_name, *lbl_output, *lbl_layer, *lbl_wpm, *lbl_wpm_max, *lbl_footer;
 static lv_obj_t *cat;
 static lv_obj_t *bat_fill[2], *bat_pct[2];
 static lv_obj_t *mod_box[4], *mod_lbl[4];
@@ -89,7 +89,47 @@ static uint32_t frame_elapsed;
 static int64_t last_change;
 static bool blanked;
 
-#define BAT_W 76
+#define BAT_W 26
+
+/* WPM history graph: one bar every GRAPH_SAMPLE_MS, newest on the right. */
+#define GRAPH_BARS 32
+#define GRAPH_SAMPLE_MS 10000
+#define GRAPH_Y 62
+#define GRAPH_H 24
+#define GRAPH_MIN_SCALE 40
+
+static lv_obj_t *graph_bar[GRAPH_BARS];
+static uint8_t graph_wpm[GRAPH_BARS];
+static uint32_t graph_elapsed;
+static int wpm_max;
+static lv_style_t bar_style;
+
+static void graph_redraw(void) {
+    int scale = GRAPH_MIN_SCALE;
+    for (int i = 0; i < GRAPH_BARS; i++) {
+        scale = MAX(scale, graph_wpm[i]);
+    }
+    for (int i = 0; i < GRAPH_BARS; i++) {
+        int h = graph_wpm[i] * GRAPH_H / scale;
+        if (graph_wpm[i] > 0 && h == 0) {
+            h = 1;
+        }
+        lv_obj_set_height(graph_bar[i], h);
+        lv_obj_set_y(graph_bar[i], GRAPH_Y + GRAPH_H - h);
+    }
+}
+
+static void graph_push(int wpm) {
+    memmove(&graph_wpm[0], &graph_wpm[1], GRAPH_BARS - 1);
+    graph_wpm[GRAPH_BARS - 1] = CLAMP(wpm, 0, 255);
+    graph_redraw();
+}
+
+static void graph_clear(void) {
+    memset(graph_wpm, 0, sizeof(graph_wpm));
+    wpm_max = 0;
+    graph_redraw();
+}
 
 static lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font) {
     lv_obj_t *l = lv_label_create(parent);
@@ -142,6 +182,7 @@ static void render_state(void) {
         lv_label_set_text(lbl_output, "");
         lv_label_set_text(lbl_layer, "---");
         lv_label_set_text(lbl_wpm, "");
+        lv_label_set_text(lbl_wpm_max, "");
         lv_label_set_text(lbl_footer, "Buscando teclado");
         for (int i = 0; i < 2; i++) {
             lv_obj_set_width(bat_fill[i], 0);
@@ -169,12 +210,15 @@ static void render_state(void) {
 
     snprintf(buf, sizeof(buf), "%d", state.wpm);
     lv_label_set_text(lbl_wpm, buf);
+    wpm_max = MAX(wpm_max, state.wpm);
+    snprintf(buf, sizeof(buf), "max %d", wpm_max);
+    lv_label_set_text(lbl_wpm_max, buf);
 
     for (int i = 0; i < 2; i++) {
         int lvl = CLAMP(state.bat[i], 0, 100);
         lv_obj_set_width(bat_fill[i], (BAT_W - 4) * lvl / 100);
         if (lvl > 0) {
-            snprintf(buf, sizeof(buf), "%d%%", lvl);
+            snprintf(buf, sizeof(buf), "%d", lvl);
         } else {
             snprintf(buf, sizeof(buf), "--");
         }
@@ -204,6 +248,9 @@ static void tick_cb(lv_timer_t *timer) {
                        next.modifiers != state.modifiers || next.profile != state.profile ||
                        next.usb_ready != state.usb_ready ||
                        next.ble_connected != state.ble_connected;
+        if (next.no_keyboards && !state.no_keyboards) {
+            graph_clear();
+        }
         state = next;
         have_data = true;
         render_state();
@@ -215,6 +262,13 @@ static void tick_cb(lv_timer_t *timer) {
     /* Screen off when no keyboard is around or nothing changed for a while. */
     bool idle = !have_data || state.no_keyboards || (now - last_change) > IDLE_BLANK_MS;
     set_blank(idle && have_data);
+
+    /* WPM history */
+    graph_elapsed += TICK_MS;
+    if (graph_elapsed >= GRAPH_SAMPLE_MS) {
+        graph_elapsed = 0;
+        graph_push(have_data && !state.no_keyboards ? state.wpm : 0);
+    }
 
     /* Bongo cat animation, speed driven by WPM. */
     int a = anim_for_wpm(have_data && !state.no_keyboards ? state.wpm : 0);
@@ -256,35 +310,54 @@ lv_obj_t *zmk_display_status_screen(void) {
 
     /* Bongo cat + WPM */
     cat = lv_image_create(screen);
-    lv_obj_set_pos(cat, 2, 34);
+    lv_obj_set_pos(cat, 0, 32);
     lv_image_set_src(cat, &bongo_cat_both1_open);
+    lv_obj_t *wpm_caption = make_label(screen, &lv_font_unscii_8);
+    lv_label_set_text(wpm_caption, "WPM");
+    lv_obj_set_pos(wpm_caption, 56, 38);
     lbl_wpm = make_label(screen, &lv_font_unscii_16);
-    lv_obj_set_width(lbl_wpm, 60);
+    lv_obj_set_width(lbl_wpm, 48);
     lv_obj_set_style_text_align(lbl_wpm, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_align(lbl_wpm, LV_ALIGN_TOP_RIGHT, -2, 36);
-    lbl_wpm_caption = make_label(screen, &lv_font_unscii_8);
-    lv_label_set_text(lbl_wpm_caption, "WPM");
-    lv_obj_align(lbl_wpm_caption, LV_ALIGN_TOP_RIGHT, -2, 54);
+    lv_obj_align(lbl_wpm, LV_ALIGN_TOP_RIGHT, 0, 33);
+    lbl_wpm_max = make_label(screen, &lv_font_unscii_8);
+    lv_obj_set_width(lbl_wpm_max, 72);
+    lv_obj_set_style_text_align(lbl_wpm_max, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_align(lbl_wpm_max, LV_ALIGN_TOP_RIGHT, 0, 51);
 
-    /* Batteries: left half (central) and right half */
+    /* WPM graph (bars share one style to keep LVGL memory low) */
+    lv_style_init(&bar_style);
+    lv_style_set_bg_color(&bar_style, lv_color_white());
+    lv_style_set_bg_opa(&bar_style, LV_OPA_COVER);
+    lv_style_set_border_width(&bar_style, 0);
+    lv_style_set_radius(&bar_style, 0);
+    lv_style_set_pad_all(&bar_style, 0);
+    for (int i = 0; i < GRAPH_BARS; i++) {
+        graph_bar[i] = lv_obj_create(screen);
+        lv_obj_remove_style_all(graph_bar[i]);
+        lv_obj_add_style(graph_bar[i], &bar_style, 0);
+        lv_obj_set_pos(graph_bar[i], i * 4, GRAPH_Y + GRAPH_H);
+        lv_obj_set_size(graph_bar[i], 3, 0);
+    }
+    make_box(screen, 0, GRAPH_Y + GRAPH_H, 128, 1, true);
+
+    /* Batteries: left half (central) and right half, one row */
     static const char *const sides[2] = {"L", "R"};
     for (int i = 0; i < 2; i++) {
-        int y = 68 + i * 12;
-        lv_obj_t *s = make_label(screen, &lv_font_unscii_8);
-        lv_label_set_text(s, sides[i]);
-        lv_obj_set_pos(s, 0, y);
-        make_box(screen, 12, y, BAT_W, 9, false);
-        bat_fill[i] = make_box(screen, 14, y + 2, 0, 5, true);
+        int x = i * 66;
+        int y = 90;
+        lv_obj_t *sl = make_label(screen, &lv_font_unscii_8);
+        lv_label_set_text(sl, sides[i]);
+        lv_obj_set_pos(sl, x, y);
+        make_box(screen, x + 9, y, BAT_W, 9, false);
+        bat_fill[i] = make_box(screen, x + 11, y + 2, 0, 5, true);
         bat_pct[i] = make_label(screen, &lv_font_unscii_8);
-        lv_obj_set_width(bat_pct[i], 36);
-        lv_obj_set_style_text_align(bat_pct[i], LV_TEXT_ALIGN_RIGHT, 0);
-        lv_obj_align(bat_pct[i], LV_ALIGN_TOP_RIGHT, 0, y);
+        lv_obj_set_pos(bat_pct[i], x + 9 + BAT_W + 2, y);
     }
 
     /* Modifiers (macOS names) */
     static const char *const mods[4] = {"CTL", "OPT", "CMD", "SFT"};
     for (int i = 0; i < 4; i++) {
-        mod_box[i] = make_box(screen, i * 32, 96, 31, 12, false);
+        mod_box[i] = make_box(screen, i * 32, 103, 31, 12, false);
         mod_lbl[i] = make_label(mod_box[i], &lv_font_unscii_8);
         lv_label_set_text(mod_lbl[i], mods[i]);
         lv_obj_center(mod_lbl[i]);
