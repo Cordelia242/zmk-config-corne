@@ -1,0 +1,10 @@
+config SSD1327_I2C_ZMK
+    bool "SSD1327 128x128 OLED over I2C (1-bit mode for ZMK/LVGL)"
+    default y
+    depends on DT_HAS_SOLOMON_SSD1327_I2C_ZMK_ENABLED
+    depends on DISPLAY
+    select I2C
+    help
+      Minimal SSD1327 driver over I2C (e.g. MSP1503 1.5" module).
+      Zephyr's own SSD1327 driver only supports SPI (MIPI-DBI).
+      LVGL renders 1 bit per pixel; each bit is sent as a 4-bit gray level.

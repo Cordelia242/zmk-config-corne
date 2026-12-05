@@ -1,24 +1,30 @@
 # This file generates the GitHub Actions matrix.
-# For simple board + shield combinations, add them to the top level board and
-# shield arrays, for more control, add individual board + shield combinations
-# to the `include` property. You can also use the `cmake-args` property to
-# pass flags to the build command and `artifact-name` to assign a name to
-# distinguish build outputs from each other:
 #
-# board: [ "nice_nano_v2" ]
-# shield: [ "corne_left", "corne_right" ]
-# include:
-#   - board: bdn9_rev2
-#   - board: nice_nano_v2
-#     shield: reviung41
-#   - board: nice_nano_v2
-#     shield: corne_left
-#     cmake-args: -DCONFIG_ZMK_USB_LOGGING=y
-#     artifact-name: corne_left_with_logging
+# Default setup: a nice!nano v2 "dongle" with an MSP1503 1.5" OLED (SSD1327, I2C)
+# is the central. Both Corne halves are peripherals of the dongle.
+# The nice!view displays on the halves are no longer used.
 #
+# Flash settings_reset on all three boards before switching between the
+# dongle setup and the standalone setup.
 ---
 include:
+  # --- Dongle setup (default) ---
   - board: nice_nano_v2
-    shield: corne_left nice_view_adapter nice_view
+    shield: corne_dongle dongle_display
+    artifact-name: corne_dongle
   - board: nice_nano_v2
-    shield: corne_right nice_view_adapter nice_view
+    shield: corne_left
+    cmake-args: -DCONFIG_ZMK_SPLIT=y -DCONFIG_ZMK_SPLIT_ROLE_CENTRAL=n
+    artifact-name: corne_left_peripheral
+  # The right half is a peripheral in both setups, so it uses one firmware.
+  - board: nice_nano_v2
+    shield: corne_right
+
+  # --- Standalone setup (no dongle, left half is central) ---
+  - board: nice_nano_v2
+    shield: corne_left
+    artifact-name: corne_left_standalone
+
+  # --- Clears pairing data; flash on every board when switching setups ---
+  - board: nice_nano_v2
+    shield: settings_reset

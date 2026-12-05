@@ -1,0 +1,9 @@
+file_format: "1"
+id: corne_dongle
+name: Corne Dongle (MSP1503 OLED)
+type: shield
+url: https://github.com/Cordelia242/zmk-config-corne
+requirements:
+  - pro_micro
+features:
+  - display
