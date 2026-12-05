@@ -7,16 +7,17 @@ ocupa uno de ellos, igual que un celular o una laptop.
 
 El firmware es [HID Remapper](https://github.com/jfedor2/hid-remapper)
 (jfedor2, licencia MIT), versión Bluetooth para nice!nano. Le agregamos la
-pantalla MSP1503 con:
+pantalla MSP1503 con una animación de **radar**:
 
-- la capa activa,
-- la batería de cada mitad,
-- los modificadores,
-- el WPM con su gráfica,
-- el estado del receptor.
+- Un barrido gira sobre tres anillos.
+- Las dos mitades del Corne son dos señales: **L** y **R**. Mientras más
+  lejos del centro está una señal, más batería tiene esa mitad. Al lado de
+  cada señal aparece el porcentaje.
+- Abajo aparece "EMPAREJANDO" o "SIN TECLADO" cuando corresponde.
+- La pantalla se apaga si no hay teclado o si no escribes en 5 minutos.
 
-Todo menos el estado del receptor sale del anuncio que ya emite la mitad
-izquierda (`CONFIG_ZMK_STATUS_ADVERTISEMENT`).
+Las baterías salen del anuncio que ya emite la mitad izquierda
+(`CONFIG_ZMK_STATUS_ADVERTISEMENT`).
 
 ## Conexiones (nice!nano v2)
 

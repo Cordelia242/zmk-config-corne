@@ -1,29 +1,24 @@
 /*
- * Status screen for the Corne Bluetooth -> USB receiver (HID Remapper running on
- * a nice!nano v2, with an MSP1503 128x128 OLED).
+ * "Radar" status screen for the Corne Bluetooth -> USB receiver (HID Remapper on a
+ * nice!nano v2, with an MSP1503 128x128 OLED).
+ *
+ * A radar sweep turns over three range rings. The two halves of the Corne are
+ * two contacts on the scope: L (left) and R (right). The farther a contact is
+ * from the centre, the more battery that half has. A small caption at the
+ * bottom shows when the receiver is pairing or has no keyboard.
  *
  * HID Remapper forwards the keys. This file only adds the screen:
- *  - layer, batteries, modifiers and WPM come from the status advertisements
- *    the Corne's left half sends (prospector-zmk-module), which we pick up with
- *    a passive scan listener;
- *  - the link state (paired / pairing / no keyboard) comes from two hooks in
- *    HID Remapper's main.cc.
+ *  - the batteries come from the status advertisements the Corne's left half
+ *    sends (prospector-zmk-module), picked up with a passive scan listener;
+ *  - the link state comes from two hooks in HID Remapper's main.cc.
  *
- *   +------------------------------+
- *   | Corne                    BT3 |
- *   |------------------------------|
- *   |           NUM-NAV            |
- *   |  (bongo cat)   WPM      74   |
- *   |                     max 92   |
- *   |  .:|||:. .:||:.   (WPM 5min) |
- *   | L [####  ] 85  R [###  ] 62  |
- *   | [CTL][OPT][CMD][SFT]         |
- *   |      USB <- Corne  OK        |
- *   +------------------------------+
+ * The scope is drawn into a 1-bit canvas, and only the part that changed is
+ * sent to the display (the I2C link manages ~5 full frames per second).
  *
  * SPDX-License-Identifier: MIT
  */
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -42,14 +37,12 @@
 
 LOG_MODULE_REGISTER(receiver_screen, LOG_LEVEL_INF);
 
-/* Full layer names (the advertisement only carries 4 characters). */
-static const char *const layer_names[] = {"QWERTY", "NUM-NAV", "SYMBOLS", "FUNCTION"};
-
-/* Blank the OLED after this long without any change, to avoid burn-in. */
+/* Blank the OLED after this long without typing or a change on the keyboard. */
 #define IDLE_BLANK_MS (5 * 60 * 1000)
 /* Forget the keyboard's status after this long without an advertisement. */
 #define ADV_TIMEOUT_MS (30 * 1000)
-#define TICK_MS 50
+#define TICK_MS 80
+#define PI_F 3.14159265f
 
 /* ---- Status advertisement (prospector-zmk-module v2.x, 26 bytes) ---- */
 
@@ -167,125 +160,180 @@ void receiver_screen_pairing(bool pairing) {
     k_spin_unlock(&lock, key);
 }
 
-/* ---- Screen ---- */
+/* ---- Radar ---- */
+
+#define SZ 128
+#define CX 64
+#define CY 64
+#define RADIUS 60
+#define SWEEP_STEP 6   /* degrees per tick: one turn every ~4.8 s */
+#define TRAIL 40       /* degrees of fading trail behind the beam */
+#define MIN_DIST 8     /* a contact never sits on the centre */
+
+/* Contact angles (0 = right, clockwise because y grows downwards). */
+static const int contact_angle[2] = {150, 25};
+static const char *const contact_name[2] = {"L", "R"};
+
+static const struct device *display_dev = DEVICE_DT_GET(DT_CHOSEN(zephyr_display));
+
+#define STRIDE (SZ / 8)
+static uint8_t canvas_buf[LV_CANVAS_BUF_SIZE(SZ, SZ, 1, LV_DRAW_BUF_STRIDE_ALIGN)]
+    __aligned(LV_DRAW_BUF_ALIGN);
+static uint8_t scope_bg[STRIDE * SZ]; /* rings and spokes, drawn once */
+static uint8_t prev[STRIDE * SZ];
+static uint8_t *pix;                  /* pixel data inside canvas_buf */
+static uint32_t pix_stride;
+
+static lv_obj_t *canvas;
+static lv_obj_t *lbl_contact[2];
+static lv_obj_t *lbl_status;
 
 static struct kb_state state;
 static int shown_links = -1;
 static bool shown_pairing;
 static uint32_t shown_seq;
-
-LV_IMAGE_DECLARE(bongo_cat_none);
-LV_IMAGE_DECLARE(bongo_cat_left1);
-LV_IMAGE_DECLARE(bongo_cat_left2);
-LV_IMAGE_DECLARE(bongo_cat_right1);
-LV_IMAGE_DECLARE(bongo_cat_right2);
-LV_IMAGE_DECLARE(bongo_cat_both1);
-LV_IMAGE_DECLARE(bongo_cat_both1_open);
-LV_IMAGE_DECLARE(bongo_cat_both2);
-
-/* Same frame sequences and speeds as englmaxi/zmk-dongle-display. */
-static const lv_image_dsc_t *const idle_imgs[] = {&bongo_cat_both1_open, &bongo_cat_both1_open,
-                                                  &bongo_cat_both1_open, &bongo_cat_both1};
-static const lv_image_dsc_t *const slow_imgs[] = {
-    &bongo_cat_left1,  &bongo_cat_both1, &bongo_cat_both1, &bongo_cat_right1, &bongo_cat_both1,
-    &bongo_cat_both1, &bongo_cat_left1, &bongo_cat_both1, &bongo_cat_both1};
-static const lv_image_dsc_t *const mid_imgs[] = {&bongo_cat_left2,  &bongo_cat_left1,
-                                                 &bongo_cat_none,   &bongo_cat_right2,
-                                                 &bongo_cat_right1, &bongo_cat_none};
-static const lv_image_dsc_t *const fast_imgs[] = {&bongo_cat_both2, &bongo_cat_both1,
-                                                  &bongo_cat_none, &bongo_cat_none};
-
-struct anim_seq {
-    const lv_image_dsc_t *const *frames;
-    uint8_t count;
-    uint16_t cycle_ms;
-};
-
-static const struct anim_seq anims[] = {
-    {idle_imgs, ARRAY_SIZE(idle_imgs), 10000},
-    {slow_imgs, ARRAY_SIZE(slow_imgs), 2000},
-    {mid_imgs, ARRAY_SIZE(mid_imgs), 500},
-    {fast_imgs, ARRAY_SIZE(fast_imgs), 200},
-};
-
-static const struct device *display_dev = DEVICE_DT_GET(DT_CHOSEN(zephyr_display));
-
-static lv_obj_t *lbl_name, *lbl_output, *lbl_layer, *lbl_wpm, *lbl_wpm_max, *lbl_footer;
-static lv_obj_t *cat;
-static lv_obj_t *bat_fill[2], *bat_pct[2];
-static lv_obj_t *mod_box[4], *mod_lbl[4];
-
-static int anim_idx = -1;
-static uint8_t frame;
-static uint32_t frame_elapsed;
+static int sweep;
 static int64_t last_change;
 static bool blanked;
 
-#define BAT_W 26
+static int16_t sin_q12[360];
 
-/* WPM history graph: one bar every GRAPH_SAMPLE_MS, newest on the right. */
-#define GRAPH_BARS 32
-#define GRAPH_SAMPLE_MS 10000
-#define GRAPH_Y 62
-#define GRAPH_H 24
-#define GRAPH_MIN_SCALE 40
+static inline int icos(int a) { return sin_q12[((a % 360) + 450) % 360]; }
+static inline int isin(int a) { return sin_q12[((a % 360) + 360) % 360]; }
 
-static lv_obj_t *graph_bar[GRAPH_BARS];
-static uint8_t graph_wpm[GRAPH_BARS];
-static uint32_t graph_elapsed;
-static int wpm_max;
-static lv_style_t bar_style;
-
-static void graph_redraw(void) {
-    int scale = GRAPH_MIN_SCALE;
-    for (int i = 0; i < GRAPH_BARS; i++) {
-        scale = MAX(scale, graph_wpm[i]);
+static inline void px(uint8_t *b, uint32_t stride, int x, int y) {
+    if (x >= 0 && x < SZ && y >= 0 && y < SZ) {
+        b[y * stride + x / 8] |= 0x80 >> (x % 8);
     }
-    for (int i = 0; i < GRAPH_BARS; i++) {
-        int h = graph_wpm[i] * GRAPH_H / scale;
-        if (graph_wpm[i] > 0 && h == 0) {
-            h = 1;
+}
+
+/* Point at angle a (degrees) and distance d from the centre. */
+static inline int polar_x(int a, int d) { return CX + ((d * icos(a)) >> 12); }
+static inline int polar_y(int a, int d) { return CY + ((d * isin(a)) >> 12); }
+
+static void ring(uint8_t *b, uint32_t stride, int r, int step) {
+    for (int a = 0; a < 360; a += step) {
+        px(b, stride, CX + (int)lroundf(r * cosf(a * PI_F / 180)),
+           CY + (int)lroundf(r * sinf(a * PI_F / 180)));
+    }
+}
+
+static void draw_background(void) {
+    memset(scope_bg, 0, sizeof(scope_bg));
+    ring(scope_bg, STRIDE, 20, 3);
+    ring(scope_bg, STRIDE, 40, 3);
+    ring(scope_bg, STRIDE, RADIUS, 1);
+    for (int a = 0; a < 360; a += 45) {
+        for (int d = 0; d < RADIUS; d += 4) {
+            px(scope_bg, STRIDE, polar_x(a, d), polar_y(a, d));
         }
-        lv_obj_set_height(graph_bar[i], h);
-        lv_obj_set_y(graph_bar[i], GRAPH_Y + GRAPH_H - h);
     }
 }
 
-static void graph_push(int wpm) {
-    memmove(&graph_wpm[0], &graph_wpm[1], GRAPH_BARS - 1);
-    graph_wpm[GRAPH_BARS - 1] = CLAMP(wpm, 0, 255);
-    graph_redraw();
+static int contact_dist(int i) {
+    int lvl = CLAMP(state.bat[i], 0, 100);
+    return MIN_DIST + (RADIUS - 4 - MIN_DIST) * lvl / 100;
 }
 
-static void graph_clear(void) {
-    memset(graph_wpm, 0, sizeof(graph_wpm));
-    wpm_max = 0;
-    graph_redraw();
+static void draw_frame(void) {
+    for (int y = 0; y < SZ; y++) {
+        memcpy(&pix[y * pix_stride], &scope_bg[y * STRIDE], STRIDE);
+    }
+
+    /* Beam and its dithered trail: denser near the beam, sparser behind. */
+    for (int k = 0; k < TRAIL; k += 2) {
+        int a = sweep - k;
+        int step = (k == 0) ? 1 : 2 + k / 8;
+        for (int d = 0; d < RADIUS; d += step) {
+            px(pix, pix_stride, polar_x(a, d), polar_y(a, d));
+        }
+    }
+
+    /* Contacts: a solid square, with a ring that grows when the beam hits it. */
+    if (state.valid) {
+        for (int i = 0; i < 2; i++) {
+            int bx = polar_x(contact_angle[i], contact_dist(i));
+            int by = polar_y(contact_angle[i], contact_dist(i));
+            int age = ((sweep - contact_angle[i]) % 360 + 360) % 360;
+            /* Fades out (blinks) during the last part of the turn. */
+            if (age < 200 || (age < 300 && (sweep / SWEEP_STEP) % 2)) {
+                for (int y = -2; y <= 2; y++) {
+                    for (int x = -2; x <= 2; x++) {
+                        px(pix, pix_stride, bx + x, by + y);
+                    }
+                }
+            }
+            if (age < 40) {
+                int r = 4 + age / 8;
+                for (int a = 0; a < 360; a += 12) {
+                    px(pix, pix_stride, bx + ((r * icos(a)) >> 12), by + ((r * isin(a)) >> 12));
+                }
+            }
+        }
+    }
 }
 
-static lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font) {
-    lv_obj_t *l = lv_label_create(parent);
-    lv_obj_set_style_text_font(l, font, 0);
-    lv_obj_set_style_text_color(l, lv_color_white(), 0);
-    lv_label_set_text(l, "");
-    return l;
+/* Only send the rows/columns that changed since the last frame. */
+static void invalidate_changes(void) {
+    int x0 = SZ, x1 = -1, y0 = SZ, y1 = -1;
+    for (int y = 0; y < SZ; y++) {
+        const uint8_t *row = &pix[y * pix_stride];
+        uint8_t *old = &prev[y * STRIDE];
+        for (int c = 0; c < STRIDE; c++) {
+            if (row[c] != old[c]) {
+                x0 = MIN(x0, c * 8);
+                x1 = MAX(x1, c * 8 + 7);
+                y0 = MIN(y0, y);
+                y1 = MAX(y1, y);
+                old[c] = row[c];
+            }
+        }
+    }
+    if (x1 >= 0) {
+        lv_area_t area = {.x1 = x0, .y1 = y0, .x2 = x1, .y2 = y1};
+        lv_obj_invalidate_area(canvas, &area);
+    }
 }
 
-static lv_obj_t *make_box(lv_obj_t *parent, int x, int y, int w, int h, bool filled) {
-    lv_obj_t *o = lv_obj_create(parent);
-    lv_obj_remove_style_all(o);
-    lv_obj_set_pos(o, x, y);
-    lv_obj_set_size(o, w, h);
-    lv_obj_set_style_bg_color(o, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(o, filled ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_color(o, lv_color_white(), 0);
-    lv_obj_set_style_border_width(o, filled ? 0 : 1, 0);
-    lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
-    return o;
+static void place_labels(void) {
+    static char buf[2][8];
+    for (int i = 0; i < 2; i++) {
+        if (!state.valid) {
+            lv_obj_add_flag(lbl_contact[i], LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        int lvl = CLAMP(state.bat[i], 0, 100);
+        if (lvl > 0) {
+            snprintf(buf[i], sizeof(buf[i]), "%s%d", contact_name[i], lvl);
+        } else {
+            snprintf(buf[i], sizeof(buf[i]), "%s?", contact_name[i]);
+        }
+        lv_label_set_text_static(lbl_contact[i], buf[i]);
+        lv_obj_update_layout(lbl_contact[i]);
+        int w = lv_obj_get_width(lbl_contact[i]);
+        int bx = polar_x(contact_angle[i], contact_dist(i));
+        int by = polar_y(contact_angle[i], contact_dist(i));
+        int x = (bx < 90) ? bx + 5 : bx - 5 - w;
+        lv_obj_set_pos(lbl_contact[i], CLAMP(x, 0, SZ - w), CLAMP(by - 5, 0, SZ - 10));
+        lv_obj_remove_flag(lbl_contact[i], LV_OBJ_FLAG_HIDDEN);
+    }
+
+    const char *status = NULL;
+    if (shown_pairing) {
+        status = "EMPAREJANDO";
+    } else if (shown_links == 0) {
+        status = "SIN TECLADO";
+    }
+    if (status) {
+        lv_label_set_text_static(lbl_status, status);
+        lv_obj_remove_flag(lbl_status, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(lbl_status, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 static void set_blank(bool blank) {
-    if (blank == blanked || !device_is_ready(display_dev)) {
+    if (blank == blanked) {
         return;
     }
     blanked = blank;
@@ -293,83 +341,6 @@ static void set_blank(bool blank) {
         display_blanking_on(display_dev);
     } else {
         display_blanking_off(display_dev);
-    }
-}
-
-static int anim_for_wpm(int wpm) {
-    if (wpm < 5) {
-        return 0;
-    } else if (wpm < 30) {
-        return 1;
-    } else if (wpm < 70) {
-        return 2;
-    }
-    return 3;
-}
-
-static void render_state(void) {
-    static char buf[24];
-
-    if (shown_pairing) {
-        lv_label_set_text(lbl_footer, "Emparejando...");
-    } else if (shown_links > 0) {
-        lv_label_set_text(lbl_footer, "USB <- Corne OK");
-    } else {
-        lv_label_set_text(lbl_footer, "Sin teclado");
-    }
-
-    if (!state.valid) {
-        lv_label_set_text(lbl_output, "");
-        lv_label_set_text(lbl_layer, "---");
-        lv_label_set_text(lbl_wpm, "");
-        lv_label_set_text(lbl_wpm_max, "");
-        for (int i = 0; i < 2; i++) {
-            lv_obj_set_width(bat_fill[i], 0);
-            lv_label_set_text(bat_pct[i], "--");
-        }
-        for (int i = 0; i < 4; i++) {
-            lv_obj_set_style_bg_opa(mod_box[i], LV_OPA_TRANSP, 0);
-            lv_obj_set_style_text_color(mod_lbl[i], lv_color_white(), 0);
-        }
-        return;
-    }
-
-    if (state.usb_ready) {
-        lv_label_set_text(lbl_output, "USB");
-    } else {
-        snprintf(buf, sizeof(buf), "BT%d%s", state.profile + 1, state.ble_connected ? "" : " x");
-        lv_label_set_text(lbl_output, buf);
-    }
-
-    if (state.layer >= 0 && state.layer < (int)ARRAY_SIZE(layer_names)) {
-        lv_label_set_text(lbl_layer, layer_names[state.layer]);
-    } else {
-        lv_label_set_text(lbl_layer, state.layer_name[0] ? state.layer_name : "?");
-    }
-
-    snprintf(buf, sizeof(buf), "%d", state.wpm);
-    lv_label_set_text(lbl_wpm, buf);
-    wpm_max = MAX(wpm_max, state.wpm);
-    snprintf(buf, sizeof(buf), "max %d", wpm_max);
-    lv_label_set_text(lbl_wpm_max, buf);
-
-    for (int i = 0; i < 2; i++) {
-        int lvl = CLAMP(state.bat[i], 0, 100);
-        lv_obj_set_width(bat_fill[i], (BAT_W - 4) * lvl / 100);
-        if (lvl > 0) {
-            snprintf(buf, sizeof(buf), "%d", lvl);
-        } else {
-            snprintf(buf, sizeof(buf), "--");
-        }
-        lv_label_set_text(bat_pct[i], buf);
-    }
-
-    static const uint8_t masks[4] = {MOD_LCTL | MOD_RCTL, MOD_LALT | MOD_RALT,
-                                     MOD_LGUI | MOD_RGUI, MOD_LSFT | MOD_RSFT};
-    for (int i = 0; i < 4; i++) {
-        bool on = state.modifiers & masks[i];
-        lv_obj_set_style_bg_opa(mod_box[i], on ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
-        lv_obj_set_style_text_color(mod_lbl[i], on ? lv_color_black() : lv_color_white(), 0);
     }
 }
 
@@ -391,139 +362,82 @@ static void tick_cb(lv_timer_t *timer) {
     }
     k_spin_unlock(&lock, key);
 
-    bool changed = links != shown_links || pairing != shown_pairing || next.valid != state.valid ||
-                   (next.valid && (next.layer != state.layer || next.wpm != state.wpm ||
-                                   next.modifiers != state.modifiers ||
-                                   next.profile != state.profile ||
-                                   next.usb_ready != state.usb_ready ||
-                                   next.ble_connected != state.ble_connected));
+    /* Typing, a layer/modifier change or a link change keeps the screen on. */
+    bool activity = links != shown_links || pairing != shown_pairing ||
+                    next.valid != state.valid ||
+                    (next.valid && (next.wpm > 0 || next.layer != state.layer ||
+                                    next.modifiers != state.modifiers));
+    bool relabel = links != shown_links || pairing != shown_pairing ||
+                   next.valid != state.valid || next.bat[0] != state.bat[0] ||
+                   next.bat[1] != state.bat[1];
 
-    if (seq != shown_seq || changed) {
-        if (state.valid && !next.valid) {
-            graph_clear();
-        }
-        shown_seq = seq;
-        shown_links = links;
-        shown_pairing = pairing;
-        state = next;
-        render_state();
-    }
-    if (changed) {
+    shown_seq = seq;
+    shown_links = links;
+    shown_pairing = pairing;
+    state = next;
+    if (activity) {
         last_change = now;
     }
+    if (relabel) {
+        place_labels();
+    }
 
-    /* Screen off when nothing is connected or nothing changed for a while. */
     bool active = state.valid || shown_links > 0 || shown_pairing;
     set_blank(!active || (now - last_change) > IDLE_BLANK_MS);
-
-    /* WPM history */
-    graph_elapsed += TICK_MS;
-    if (graph_elapsed >= GRAPH_SAMPLE_MS) {
-        graph_elapsed = 0;
-        graph_push(state.valid ? state.wpm : 0);
+    if (blanked) {
+        return;
     }
 
-    /* Bongo cat animation, speed driven by WPM. */
-    int a = anim_for_wpm(state.valid ? state.wpm : 0);
-    if (a != anim_idx) {
-        anim_idx = a;
-        frame = 0;
-        frame_elapsed = 0;
-        lv_image_set_src(cat, anims[a].frames[0]);
-    } else {
-        frame_elapsed += TICK_MS;
-        uint32_t per_frame = anims[a].cycle_ms / anims[a].count;
-        if (frame_elapsed >= per_frame) {
-            frame_elapsed = 0;
-            frame = (frame + 1) % anims[a].count;
-            lv_image_set_src(cat, anims[a].frames[frame]);
-        }
-    }
+    sweep = (sweep + SWEEP_STEP) % 360;
+    draw_frame();
+    invalidate_changes();
+}
+
+static lv_obj_t *make_label(lv_obj_t *parent) {
+    lv_obj_t *l = lv_label_create(parent);
+    lv_obj_set_style_text_font(l, &lv_font_unscii_8, 0);
+    lv_obj_set_style_text_color(l, lv_color_white(), 0);
+    /* Black box behind the text so the beam never runs through it. */
+    lv_obj_set_style_bg_color(l, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(l, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_all(l, 1, 0);
+    lv_obj_add_flag(l, LV_OBJ_FLAG_HIDDEN);
+    return l;
 }
 
 static void build_screen(void) {
+    for (int a = 0; a < 360; a++) {
+        sin_q12[a] = (int16_t)lroundf(4096.0f * sinf(a * PI_F / 180.0f));
+    }
+    draw_background();
+
     lv_obj_t *screen = lv_screen_active();
     lv_obj_set_style_bg_color(screen, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
     lv_obj_remove_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Header */
-    lbl_name = make_label(screen, &lv_font_unscii_8);
-    lv_label_set_text(lbl_name, "Corne");
-    lv_obj_align(lbl_name, LV_ALIGN_TOP_LEFT, 0, 0);
-    lbl_output = make_label(screen, &lv_font_unscii_8);
-    lv_obj_align(lbl_output, LV_ALIGN_TOP_RIGHT, 0, 0);
-    make_box(screen, 0, 10, 128, 1, true);
+    canvas = lv_canvas_create(screen);
+    lv_canvas_set_buffer(canvas, canvas_buf, SZ, SZ, LV_COLOR_FORMAT_I1);
+    lv_canvas_set_palette(canvas, 0, lv_color_to_32(lv_color_black(), LV_OPA_COVER));
+    lv_canvas_set_palette(canvas, 1, lv_color_to_32(lv_color_white(), LV_OPA_COVER));
+    lv_obj_set_pos(canvas, 0, 0);
 
-    /* Layer */
-    lbl_layer = make_label(screen, &lv_font_unscii_16);
-    lv_obj_set_width(lbl_layer, 128);
-    lv_obj_set_style_text_align(lbl_layer, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(lbl_layer, LV_ALIGN_TOP_MID, 0, 14);
+    lv_draw_buf_t *db = lv_canvas_get_draw_buf(canvas);
+    pix_stride = db->header.stride;
+    pix = db->data + 8; /* after the 2-colour palette */
+    memset(pix, 0, pix_stride * SZ);
+    memset(prev, 0, sizeof(prev));
 
-    /* Bongo cat + WPM */
-    cat = lv_image_create(screen);
-    lv_obj_set_pos(cat, 0, 32);
-    lv_image_set_src(cat, &bongo_cat_both1_open);
-    lv_obj_t *wpm_caption = make_label(screen, &lv_font_unscii_8);
-    lv_label_set_text(wpm_caption, "WPM");
-    lv_obj_set_pos(wpm_caption, 56, 38);
-    lbl_wpm = make_label(screen, &lv_font_unscii_16);
-    lv_obj_set_width(lbl_wpm, 48);
-    lv_obj_set_style_text_align(lbl_wpm, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_align(lbl_wpm, LV_ALIGN_TOP_RIGHT, 0, 33);
-    lbl_wpm_max = make_label(screen, &lv_font_unscii_8);
-    lv_obj_set_width(lbl_wpm_max, 72);
-    lv_obj_set_style_text_align(lbl_wpm_max, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_align(lbl_wpm_max, LV_ALIGN_TOP_RIGHT, 0, 51);
-
-    /* WPM graph (bars share one style to keep LVGL memory low) */
-    lv_style_init(&bar_style);
-    lv_style_set_bg_color(&bar_style, lv_color_white());
-    lv_style_set_bg_opa(&bar_style, LV_OPA_COVER);
-    lv_style_set_border_width(&bar_style, 0);
-    lv_style_set_radius(&bar_style, 0);
-    lv_style_set_pad_all(&bar_style, 0);
-    for (int i = 0; i < GRAPH_BARS; i++) {
-        graph_bar[i] = lv_obj_create(screen);
-        lv_obj_remove_style_all(graph_bar[i]);
-        lv_obj_add_style(graph_bar[i], &bar_style, 0);
-        lv_obj_set_pos(graph_bar[i], i * 4, GRAPH_Y + GRAPH_H);
-        lv_obj_set_size(graph_bar[i], 3, 0);
-    }
-    make_box(screen, 0, GRAPH_Y + GRAPH_H, 128, 1, true);
-
-    /* Batteries: left half (central) and right half, one row */
-    static const char *const sides[2] = {"L", "R"};
     for (int i = 0; i < 2; i++) {
-        int x = i * 66;
-        int y = 90;
-        lv_obj_t *sl = make_label(screen, &lv_font_unscii_8);
-        lv_label_set_text(sl, sides[i]);
-        lv_obj_set_pos(sl, x, y);
-        make_box(screen, x + 9, y, BAT_W, 9, false);
-        bat_fill[i] = make_box(screen, x + 11, y + 2, 0, 5, true);
-        bat_pct[i] = make_label(screen, &lv_font_unscii_8);
-        lv_obj_set_pos(bat_pct[i], x + 9 + BAT_W + 2, y);
+        lbl_contact[i] = make_label(screen);
     }
-
-    /* Modifiers (macOS names) */
-    static const char *const mods[4] = {"CTL", "OPT", "CMD", "SFT"};
-    for (int i = 0; i < 4; i++) {
-        mod_box[i] = make_box(screen, i * 32, 103, 31, 12, false);
-        mod_lbl[i] = make_label(mod_box[i], &lv_font_unscii_8);
-        lv_label_set_text(mod_lbl[i], mods[i]);
-        lv_obj_center(mod_lbl[i]);
-    }
-
-    /* Footer: receiver link state */
-    lbl_footer = make_label(screen, &lv_font_unscii_8);
-    lv_obj_set_width(lbl_footer, 128);
-    lv_obj_set_style_text_align(lbl_footer, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(lbl_footer, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lbl_status = make_label(screen);
+    lv_obj_align(lbl_status, LV_ALIGN_BOTTOM_MID, 0, 0);
 
     last_change = k_uptime_get();
-    render_state();
+    place_labels();
+    draw_frame();
+    invalidate_changes();
     lv_timer_create(tick_cb, TICK_MS, NULL);
 }
 
