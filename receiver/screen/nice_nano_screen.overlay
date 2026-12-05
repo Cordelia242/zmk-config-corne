@@ -1,0 +1,68 @@
+/*
+ * Corne receiver: nice!nano v2 + MSP1503 1.5" OLED (SSD1327, 128x128, I2C).
+ *
+ * HID Remapper already uses D2 (P0.17) for its pairing button and D3 (P0.20)
+ * for its activity LED, so the screen goes on D4/D5:
+ *
+ *   nice!nano v2        MSP1503
+ *   VCC  (3.3 V)   ->   VCC
+ *   GND            ->   GND
+ *   D4 / P0.22     ->   SDA
+ *   D5 / P0.24     ->   SCL
+ *
+ * Optional: a push button from D2 / P0.17 to GND = "pair new keyboard"
+ * (hold 3 s to forget all paired keyboards).
+ */
+
+/ {
+    chosen {
+        zephyr,display = &oled;
+    };
+};
+
+/* The nice!nano v2 VCC pin is switched by P0.13 (high = on). */
+&gpio0 {
+    vcc_on {
+        gpio-hog;
+        gpios = <13 GPIO_ACTIVE_HIGH>;
+        output-high;
+    };
+};
+
+&pinctrl {
+    receiver_i2c_default: receiver_i2c_default {
+        group1 {
+            psels = <NRF_PSEL(TWIM_SDA, 0, 22)>,
+                    <NRF_PSEL(TWIM_SCL, 0, 24)>;
+        };
+    };
+
+    receiver_i2c_sleep: receiver_i2c_sleep {
+        group1 {
+            psels = <NRF_PSEL(TWIM_SDA, 0, 22)>,
+                    <NRF_PSEL(TWIM_SCL, 0, 24)>;
+            low-power-enable;
+        };
+    };
+};
+
+&i2c0 {
+    status = "okay";
+    compatible = "nordic,nrf-twim";
+    pinctrl-0 = <&receiver_i2c_default>;
+    pinctrl-1 = <&receiver_i2c_sleep>;
+    pinctrl-names = "default", "sleep";
+    clock-frequency = <I2C_BITRATE_FAST>;
+
+    /* MSP1503 modules ship at 0x3C. If the screen stays dark, try 0x3D. */
+    oled: ssd1327@3c {
+        compatible = "solomon,ssd1327-i2c-zmk";
+        reg = <0x3c>;
+        width = <128>;
+        height = <128>;
+        /* 0x51 = usual orientation; 0x42 rotates 180 degrees. */
+        remap-value = <0x51>;
+        contrast = <0x60>;
+        gray-level = <15>;
+    };
+};

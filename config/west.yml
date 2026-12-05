@@ -2,10 +2,19 @@ manifest:
   remotes:
     - name: zmkfirmware
       url-base: https://github.com/zmkfirmware
+    - name: prospector
+      url-base: https://github.com/t-ogura
   projects:
+    # ZMK main (Zephyr 4.1): the screen ("scanner") firmware needs it.
     - name: zmk
       remote: zmkfirmware
-      revision: v0.2
+      revision: main
       import: app/west.yml
+    # Keyboard side: broadcasts layer/battery/mods/WPM over BLE advertisements.
+    # Screen side: listens to those advertisements (no pairing, no BT slot used).
+    - name: prospector-zmk-module
+      remote: prospector
+      revision: v2.2.3
+      path: modules/prospector-zmk-module
   self:
     path: config

@@ -1,0 +1,107 @@
+diff --git a/firmware-bluetooth/CMakeLists.txt b/firmware-bluetooth/CMakeLists.txt
+index 8aa98f8..a6263ce 100644
+--- a/firmware-bluetooth/CMakeLists.txt
++++ b/firmware-bluetooth/CMakeLists.txt
+@@ -23,3 +23,9 @@ target_sources(app PRIVATE
+     ${REMAPPER_SRC}/remapper.cc
+     ${REMAPPER_SRC}/ps_auth.cc
+ )
++
++# Optional status screen, added by the Corne receiver build (zmk-config-corne).
++if(DEFINED ENV{RECEIVER_SCREEN_DIR})
++    set(RECEIVER_SCREEN_DIR $ENV{RECEIVER_SCREEN_DIR})
++    include(${RECEIVER_SCREEN_DIR}/screen.cmake)
++endif()
+diff --git a/firmware-bluetooth/src/main.cc b/firmware-bluetooth/src/main.cc
+index 1a23550..20a5337 100644
+--- a/firmware-bluetooth/src/main.cc
++++ b/firmware-bluetooth/src/main.cc
+@@ -31,6 +31,11 @@
+ 
+ LOG_MODULE_REGISTER(remapper, LOG_LEVEL_DBG);
+ 
++// Optional status screen hooks (see the Corne receiver in zmk-config-corne).
++// They are weak so the firmware still links when the screen isn't built in.
++extern "C" __attribute__((weak)) void receiver_screen_connections(int count);
++extern "C" __attribute__((weak)) void receiver_screen_pairing(bool pairing);
++
+ #define CHK(X) ({ int err = X; if (err != 0) { LOG_ERR("%s returned %d (%s:%d)", #X, err, __FILE__, __LINE__); } err == 0; })
+ 
+ static const int SCAN_DELAY_MS = 1000;
+@@ -127,6 +132,9 @@ static const struct gpio_dt_spec led0 = GPIO_DT_SPEC_GET(LED0_NODE, gpios);
+ static const struct gpio_dt_spec led1 = GPIO_DT_SPEC_GET(LED1_NODE, gpios);
+ 
+ static bool scanning = false;
++// Passive scan with no filters, run when all bonded peers are connected so
++// that the status screen still sees the keyboard's status advertisements.
++static bool observing = false;
+ static bool peers_only = true;
+ 
+ static struct bt_le_conn_param* conn_param = BT_LE_CONN_PARAM(6, 6, 44, 400);
+@@ -184,6 +192,9 @@ static void led_work_fn(struct k_work* work) {
+ }
+ 
+ static void set_led_mode(LedMode led_mode_) {
++    if (receiver_screen_pairing) {
++        receiver_screen_pairing(led_mode_ == LedMode::ON);
++    }
+     if (atomic_set(&led_mode, (atomic_val_t) led_mode_) != (atomic_val_t) led_mode_) {
+         k_work_reschedule(&led_work, K_NO_WAIT);
+     }
+@@ -223,6 +234,9 @@ static int count_connections() {
+     int conn_count = 0;
+     bt_conn_foreach(BT_CONN_TYPE_LE, count_conn_cb, &conn_count);
+     atomic_set(&led_blink_count, conn_count);
++    if (receiver_screen_connections) {
++        receiver_screen_connections(conn_count);
++    }
+     return conn_count;
+ }
+ 
+@@ -263,15 +277,46 @@ static bool scan_setup_filters() {
+     return true;
+ }
+ 
++static void observe_start() {
++    if (observing || !receiver_screen_connections) {
++        return;
++    }
++    // No filters: everything goes to the "no match" callback, so the scan
++    // module never tries to connect while we're only listening.
++    bt_scan_filter_disable();
++    struct bt_le_scan_param param = {
++        .type = BT_LE_SCAN_TYPE_PASSIVE,
++        .options = BT_LE_SCAN_OPT_NONE,
++        .interval = 0x00A0,  // 100 ms
++        .window = 0x0030,    // 30 ms
++    };
++    int err = bt_le_scan_start(&param, NULL);
++    if (err == 0 || err == -EALREADY) {
++        observing = true;
++        LOG_DBG("Observing status advertisements.");
++    } else {
++        LOG_ERR("bt_le_scan_start (observe) returned %d", err);
++    }
++}
++
++static void observe_stop() {
++    if (observing) {
++        bt_le_scan_stop();
++        observing = false;
++    }
++}
++
+ static void scan_start_work_fn(struct k_work* work) {
+     if (scanning) {
+         scan_stop();
+     }
+     if (scan_setup_filters()) {
++        observe_stop();
+         scan_start();
+         set_led_mode(peers_only ? LedMode::BLINK : LedMode::ON);
+     } else {
+         set_led_mode(LedMode::BLINK);
++        observe_start();
+     }
+ }
+ static K_WORK_DELAYABLE_DEFINE(scan_start_work, scan_start_work_fn);

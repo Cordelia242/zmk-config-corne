@@ -1,0 +1,38 @@
+name: Build receiver
+
+on:
+  push:
+    paths:
+      - 'receiver/**'
+      - 'drivers/display/**'
+      - 'dts/bindings/display/**'
+      - 'boards/shields/msp1503_screen/src/bongo_cat_images.c'
+      - '.github/workflows/receiver.yml'
+  pull_request:
+    paths:
+      - 'receiver/**'
+      - 'drivers/display/**'
+      - 'dts/bindings/display/**'
+      - 'boards/shields/msp1503_screen/src/bongo_cat_images.c'
+      - '.github/workflows/receiver.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache nRF Connect SDK
+        uses: actions/cache@v4
+        with:
+          path: receiver/sdk
+          key: ncs-v3.4.2
+      - name: Build (HID Remapper + MSP1503 screen)
+        run: |
+          docker run --rm -v "$PWD":/workdir/project -w /workdir/project \
+            ghcr.io/zephyrproject-rtos/ci:v0.29.2 \
+            bash -c 'git config --global --add safe.directory "*" && receiver/build.sh'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: corne_receiver
+          path: receiver/artifacts/*.uf2
